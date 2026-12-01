@@ -353,6 +353,7 @@ class RagPipeline:
                 # 用抽取器记录的真实状态：不能在这里再调 should_stop()——
                 # 用户点过停止后 cancel 标记会一直为 True，会把没被中断的任务误报成「提前停止」
                 "stopped_early": bool(self.extractor.stopped_early),
+                "units": getattr(self.extractor, "_unit_stats", {"enabled": False}),
                 "dropped": self.extractor.dropped}
 
     # ---------------------------------------------------------- 写回

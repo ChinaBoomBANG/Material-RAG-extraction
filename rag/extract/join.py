@@ -119,6 +119,102 @@ def inherit_within_sample(records: list) -> dict:
     return stats
 
 
+# ------------------------------------------------------------------ 1b. 文档级母合金继承
+
+def _status_core(s: str) -> str:
+    """剥掉状态后缀，只留样品编号核心：'6082-T6'/'AA6082 T6' -> '6082'。
+
+    性能表常写「牌号 + 状态」，成分表只写牌号；直接比字符串对不上，
+    先把 T4/T6/O/peak-aged/under-aged/S1..S9 这类尾巴去掉再比。
+    """
+    t = _norm(s)
+    t = re.sub(r"(peak|under|over)[-_ ]?aged", "", t)
+    t = re.sub(r"\bt[0-9]{1,2}[a-z]?\b", "", t)
+    t = re.sub(r"\bo\b|\bf\b|\bw\b", "", t)
+    t = re.sub(r"\bs\d{1,2}\b", "", t)          # S1..S9 试样编号
+    return _core(t)
+
+
+def inherit_doc_master(records: list, prefix_match: bool = True) -> dict:
+    """同篇只有**一个**母合金成分时，把成分继承给全篇所有无成分记录。
+
+    这是「跨表/跨段落样品代号指代丢失」的确定性解法：论文在 Table 1 统一给出
+    基础母合金成分，后文结果章节只用热处理状态或工艺代号（Peak-aged / T6 /
+    Sample S1–S6）汇报性能。此时**标签之间没有任何字面关系**，link_labels 的
+    AA6082->6082 规则完全帮不上忙；但只要全篇只有一个母合金，所有性能必然
+    属于它，继承是定义而非推断。
+
+    多个母合金时，只允许「编号核心唯一命中」的前缀匹配（6082-T6 -> 6082），
+    命中不唯一或命中不到就**留空不猜**，并计入 ambiguous。
+    """
+    by_doc: dict[str, list] = defaultdict(list)
+    for r in records:
+        by_doc[getattr(r, "source_doc", "")].append(r)
+
+    stats = {"docs": 0, "single_master": 0, "prefix_linked": 0,
+             "ambiguous": 0, "filled": 0, "records": 0}
+
+    for _doc, rs in by_doc.items():
+        donors = [r for r in rs if _has(getattr(r, "composition", {}))]
+        if not donors:
+            continue
+        needy = [r for r in rs if not _has(getattr(r, "composition", {}))]
+        if not needy:
+            continue
+        stats["docs"] += 1
+
+        # 按成分签名给母合金分组（同名不同成分要分开，不能合并）
+        by_sig: dict[tuple, list] = defaultdict(list)
+        for d in donors:
+            by_sig[_comp_sig(d)].append(d)
+        # 每个签名挑成分字段最多的一条作 donor，并记下它出现过的标签
+        master: dict[tuple, tuple] = {}
+        for sig, ds in by_sig.items():
+            best = max(ds, key=lambda r: sum(
+                1 for v in (r.composition or {}).values()
+                if getattr(v, "value", None) not in (None, "")))
+            labels = {_lab(r) for r in ds} | {_status_core(_lab(r)) for r in ds}
+            master[sig] = (best, {x for x in labels if x})
+
+        if len(master) == 1:
+            stats["single_master"] += 1
+            donor = next(iter(master.values()))[0]
+            targets = [(r, donor) for r in needy]
+        elif prefix_match:
+            targets = []
+            for r in needy:
+                core = _status_core(_lab(r))
+                hits = [(sig, d) for sig, (d, labs) in master.items()
+                        if core and (core in labs or any(
+                            core in _status_core(x) or _status_core(x) in core
+                            for x in labs))]
+                # 只在「唯一签名」命中时继承；多个母合金都可能就不猜
+                sigs = {sig for sig, _ in hits}
+                if len(sigs) == 1:
+                    targets.append((r, hits[0][1]))
+                    stats["prefix_linked"] += 1
+                else:
+                    stats["ambiguous"] += 1
+        else:
+            stats["ambiguous"] += len(needy)
+            continue
+
+        for r, donor in targets:
+            got = 0
+            for k, fv in donor.composition.items():
+                cur = r.composition.get(k)
+                if cur is not None and getattr(cur, "value", None) not in (None, ""):
+                    continue
+                new = copy.deepcopy(fv)
+                new.parsed = dict(new.parsed or {}, provenance="inherit-doc-master")
+                r.composition[k] = new
+                got += 1
+            if got:
+                stats["filled"] += got
+                stats["records"] += 1
+    return stats
+
+
 # ------------------------------------------------------------------ 2. 表连接
 
 def link_labels(records: list, llm=None, max_calls: int = 200) -> dict:
@@ -357,6 +453,10 @@ def run_join(records: list, llm=None, conf: dict | None = None) -> tuple[list, d
         return records, {}
     before = len(records)
     s1 = inherit_within_sample(records) if jc.get("inherit", True) else {}
+    # 同篇唯一母合金 -> 全篇继承：补的是「成分表用 Base alloy、性能表用 T6/S1-S6」
+    # 这类标签完全没有字面关系的跨表丢失，放在标签对齐之前做（确定性、零调用）。
+    s1b = inherit_doc_master(records, prefix_match=bool(jc.get("doc_master_prefix", True))) \
+        if jc.get("doc_master", True) else {}
     s2 = link_labels(records, llm if jc.get("llm_link", True) else None,
                      int(jc.get("max_calls", 200) or 200)) \
         if jc.get("link_labels", True) else {}
@@ -364,4 +464,4 @@ def run_join(records: list, llm=None, conf: dict | None = None) -> tuple[list, d
         s2["applied_cells"] = apply_links(records)
     rows, s3 = shape_rows(records)
     return rows, {"records_before": before, "rows_after": len(rows),
-                  "inherit": s1, "link": s2, "shape": s3}
+                  "inherit": s1, "doc_master": s1b, "link": s2, "shape": s3}

@@ -65,6 +65,21 @@ def _pred_only_caption(text: str) -> bool:
     cap = first[len("[表格]"):].strip() if first.startswith("[表格]") else ""
     return bool(_PRED_HINT.search(cap)) and not bool(_MEAS_HINT.search(cap))
 
+
+_UNIT_STAT_KEYS = ("hardness_moved", "time_converted", "at_pct_fields",
+                   "at_pct_converted", "records")
+
+
+def _merge_unit_stats(acc: dict, one: dict) -> dict:
+    """累加单位后处理统计（跨批次/跨块汇总）。"""
+    out = dict(acc)
+    if not one.get("enabled"):
+        return out
+    out["enabled"] = True
+    for k in _UNIT_STAT_KEYS:
+        out[k] = int(out.get(k, 0)) + (1 if k == "records" else int(one.get(k, 0) or 0))
+    return out
+
 SYSTEM_PROMPT = """你是一名材料科学文献数据抄录员，唯一的工作是把论文原文中的数据**原样转录**出来。
 
 你必须遵守以下铁律：
@@ -110,7 +125,12 @@ SYSTEM_PROMPT = """你是一名材料科学文献数据抄录员，唯一的工�
 14. 标注「参考上下文·仅供理解·不得从中抽取」的文字**不是抽取对象**：
     它只用来帮你判断表格里的单位、测试条件、样品对应关系（例如哪一组是预测值、
     时效温度是多少）。你**不得**从参考上下文里取任何数值填进字段——
-    所有数据只能来自上方带 [序号] 的目标块。"""
+    所有数据只能来自上方带 [序号] 的目标块。
+15. **不同处理状态各占一条，成分在每条里重复抄**：原文出现 T4 / T6 /
+    peak-aged / S1–S6 / 1# 等状态或试样代号时，逐字抄进 note；同一合金的
+    不同状态是**不同记录**，不要把几个状态并成一条，也不要因为成分一样
+    就只输出第一条。单位（min / s / at.% / HV / HB）照抄进 raw 与 quote，
+    换算与制式分流由程序完成，你不要做算术。"""
 
 USER_TEMPLATE = """【本次要抽取的字段清单】
 {schema}
@@ -167,6 +187,7 @@ class Extractor:
         specs = dict(specs)
         specs.setdefault("alloy", ALLOY_SPEC)      # 每条记录都需要标识合金
         self.dropped = []
+        self._unit_stats = {"enabled": False}       # 单位后处理统计，供 pipeline 报告
         batch = int(self.conf["extract"].get("batch_chunks", 6))
         batches = [chunks[i:i + batch] for i in range(0, len(chunks), batch)]
         if not batches:
@@ -478,6 +499,14 @@ class Extractor:
 
             if note:
                 rec.warnings.append(f"条件说明：{note}")
+
+            # 单位/量纲后处理：min->h 换算、at.% 与 wt.% 隔离、硬度分流。
+            # 放在所有证据/对齐/常识校验之后：先确认"这个数属于这个字段"，
+            # 再谈它该用什么单位。独立成层，避免往上面的校验链里继续塞分支。
+            from .conditioning import condition_record
+            self._unit_stats = _merge_unit_stats(
+                getattr(self, "_unit_stats", {}), condition_record(rec, self.conf))
+
             if any(rec.composition) or any(rec.process) or any(rec.microstructure) or any(rec.properties):
                 out.append(rec)
             elif violations or qviol:

@@ -39,14 +39,17 @@ RAG/
 │   ├── extract/
 │   │   ├── schema.py           内置字段词典 + Excel 表头 → 抽取契约
 │   │   ├── normalize.py        数值·区间·界限解析 + 证据回链 + 常识/量纲校验
+│   │   ├── units.py            单位换算与量纲识别（at.%→wt.%、min/s/d→h、HV/HB）
+│   │   ├── conditioning.py     记录级转录后处理（换算 / 隔离 / 硬度分流，带 provenance）
 │   │   ├── process_card.py     文档级工艺配方卡（补全跨块的工艺参数）
 │   │   ├── rounds.py           多轮定向补全（只补缺的字段，收敛即停）
-│   │   ├── join.py             表格连接与成形（一行一个样品）
+│   │   ├── join.py             表格连接与成形（一行一个样品 + 同篇母合金继承）
 │   │   └── extractor.py        抽取引擎（转录提示词 + 证据校验 + 跨块合并 + 并发）
 │   ├── writeback/
-│   │   ├── excel.py            表头驱动写回：预览 / 备份 / 追加
+│   │   ├── excel.py            表头驱动写回：预览 / 备份 / upsert 回填
 │   │   ├── diff.py             工作簿快照与逐单元格 diff
 │   │   └── clean.py            导出后的基础清洗（trim / 去重，可选）
+│   ├── export_modeling.py      建模导出层（区间/界限显式化 + 唯一键 + 空值归因）
 │   ├── pipeline.py             高层管线（检索 / 抽取 / 写回）
 │   ├── cli.py                  命令实现
 │   └── web/
@@ -59,7 +62,9 @@ RAG/
 ├── scripts/
 │   ├── fetch_embedding_model.py   下载 embedding 模型（hf-mirror 直链）
 │   ├── build_web.py               前端构建自动化（npm 探测 / 安装 / 构建 / 自检）
-│   └── selftest.py                不依赖 LLM 的全链路自测（308 项断言）
+│   ├── bench_extract.py           提示词 A/B 基准（固定块与 schema，只换提示词）
+│   ├── batch_extract.py           批量抽取 CLI（逐篇落盘 / 断点续跑 / 失败清单）
+│   └── selftest.py                不依赖 LLM 的全链路自测（366 项断言）
 └── data/
     ├── raw_pdfs/              放你的文献 PDF
     ├── index/                 索引产物（chunks / vectors / bm25 / docs）
@@ -289,6 +294,14 @@ Excel 表头:  合金牌号 | Si(wt.%) | 时效温度 | 抗拉强度Rm(MPa) | �
 单位归一（`wt%` → `wt.%`）全部由 `normalize.py` 的确定性代码完成。
 把算术从模型手里拿走，就消灭了一整类错误来源。
 
+同一条原则延伸到单位：模型只照抄 `raw` / `quote`（`min`、`s`、`at.%`、`HV`、`HB` 怎么写就怎么抄），
+`min/s/d → h`、`at.%` 与 `wt.%` 主表隔离、HV/HB 制式分流全部由
+`units.py` + `conditioning.py` 在转录之后完成。每次改写都带 `provenance` 与 warning，
+结果面板顶部的「单位处理 N 格」就是这层统计。**at.% 绝不静默写进 wt.% 列**：
+主列 value 清空，原值留 `at_pct_original` / `source_unit="at.%"`，换算值另存
+`parsed["wt_equiv"]`（`extract.unit_conversion.at_pct: blank` 可只要留空、不换算）。
+只给出 1 个合金元素且未给 Al 时不反推余量，避免凭一个数字臆造 99% Al。
+
 **特殊值在结果表格里怎么填**（写进 Excel 的 `value` 列，全部保留原文写法）：
 
 | 原文写法 | 解析类型 | 表格里的值 | 内部结构 |
@@ -389,6 +402,26 @@ extract:
 
 写入按牌号**回填已有行的空格**，回填不了才追加到末尾，不覆盖任何已有值；`diff` 会明确指出哪些单元格被改动。
 
+### 7. 提示词不是越长越好：改动要过 A/B 基准
+
+`scripts/bench_extract.py` 固定 3 篇文献的 3 个表格块、固定 17 列 schema、
+固定模型和生成参数，**只换 `SYSTEM_PROMPT`**，统计 records / fields / 逐字核验率 /
+warnings / 耗时。2026-11-30 在本机 12B（LM Studio）实测：
+
+| 版本 | 提示词 | records | fields | 逐字核验率 | warnings | 耗时 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 改前（14 条） | 1847 字 | 25 | 68 | 100% | 33 | 487 s |
+| 加规则 15~18 | 2632 字 | 25 | 68 | **85.29%** | 49 | 480 s |
+| 精简（只留第 15 条） | 2066 字 | 25 | 68 | **100%** | **21** | **440 s** |
+
+长提示词让本地小模型的逐字核验率掉了 14.7 个点，**已撤回**。保留的是精简版里
+唯一一条程序侧无法代劳的规则：不同处理状态（T4/T6/peak-aged/S1–S6）各占一条、
+成分在每条重复抄、单位照抄，换算交给程序。其余规则全部由
+`units.py` / `conditioning.py` / `join.py` 的确定性代码承接。
+
+> 基准只取每篇第一个表格块，所以 `by_group` 全是 composition：它验证的是
+> 「转录是否忠实」，**不是完整率**。完整率要看 join / 工艺卡 / 多轮补全之后的整表。
+
 ---
 
 ## 四、配置速查（config.yaml）
@@ -428,7 +461,11 @@ extract:
 | `extract.rounds.max_calls_total` | 本次抽取的补全调用总上限（默认 400），防止跑飞 |
 | `extract.join.enabled` | 表格连接与成形（默认开）：成分继承 + 标签对齐 + 一行一个样品 |
 | `extract.join.inherit` | 同（文献, 标签）内成分继承；样品级属性必须跟随每个条件行 |
+| `extract.join.doc_master` | 同篇只报一个母合金成分时，继承给全篇所有记录（默认开） |
+| `extract.join.doc_master_prefix` | 多母合金时按编号核心唯一命中才继承（`6082-T6 → 6082`，默认开）；歧义留空不猜 |
 | `extract.join.llm_link` | 标签规则匹配不上时让模型给映射（每篇 1 次，输出只有映射表） |
+| `extract.unit_conversion.enabled` | 记录级单位后处理总开关（默认开）：时间换算、at.% 隔离、HV/HB 分流 |
+| `extract.unit_conversion.at_pct` | `convert`（默认）= 主列留空 + 换算值另存 `wt_equiv`；`blank` = 只留空不换算 |
 
 ---
 
@@ -438,11 +475,14 @@ extract:
 my_venv\Scripts\python.exe scripts/selftest.py
 ```
 
-共 **308 项断言**，覆盖：数值/区间/界限解析、单位归一、原文证据回链、字段-数值对齐、
+共 **366 项断言**，覆盖：数值/区间/界限解析、单位归一、原文证据回链、字段-数值对齐、
 成分常识校验（含「Si 被抽成 90 多必须拦下」）、表头映射、双栏阅读顺序、PDF 解析与表格识别、
 向量索引与混合检索、抽取证据链（含「编造字段必须被拦下」）、跨块记录合并、表格参考上下文、
 模板增删移与同名覆盖、Excel 备份/写入/逐格 diff、无表格时的终端渲染、启动脚本、
-SSE 事件补发、任务接管时效、结果落盘与重开恢复。**全部不依赖 LM Studio**，可离线跑。
+SSE 事件补发、任务接管时效、结果落盘与重开恢复，以及本轮新增的
+单位换算 / at.% 隔离 / 硬度分流、同篇母合金成分继承、建模导出层（含「整列区间仍算数值列」
+的回归）、工艺卡 unmatched 原因分类、批量 CLI 断点续跑、含中文报告头的 ASCII 安全编码。
+**全部不依赖 LM Studio**，可离线跑。
 
 ---
 
@@ -606,9 +646,48 @@ my_venv\Scripts\python.exe -m rag.cli fill --schema data\schemas\my.yaml --excel
 | 全半角归一 | NFKC + 统一减号/波浪号 | `８０．５` → `80.5` |
 | 修数字内空格 | 修被空格劈开的数字 | `1. 59` / `0 . 62` → `1.59` / `0.62` |
 
-**不做**：单位换算、取中值、改写数值。`0–2.40`、`380 ± 2`、`Fig. 5`、`Al₁₅(FeMnCr)₃Si₂` 这类都会被原样保留（有断言守着）。
+**清洗层不做**：单位换算、取中值、改写数值。`0–2.40`、`380 ± 2`、`Fig. 5`、`Al₁₅(FeMnCr)₃Si₂` 这类都会被原样保留（有断言守着）。
+单位换算与 at.% 隔离属于**抽取侧**的 `conditioning.py`（带 provenance，见第三节）；
+下面这层「建模视图」做的是另一件事：把区间/界限**无损显式化**，同样不改数值语义。
 
 导出后界面会显示「扫描 N 格 / 修正 M 格 / 各项规则命中数」，可以据此复核改了什么。
+
+### 建模视图：让 pandas 能直接读（导出时勾选）
+
+抽取结果是给人看的宽表，直接喂给建模管线会卡在第一步：数值列里混着
+`0.6–1.2`、`≤0.02`、`117:1`、`495/510/540（三级）`、`室温`，整列变成 object；
+微量元素列 90% 以上是 0，把「未报」和「实测为 0」混成一个值。
+
+勾选「建模视图」后走 `rag/export_modeling.py`，只做无损显式化：
+
+| 原单元格 | 主列 | 新增标记列 |
+| --- | --- | --- |
+| `0.6–1.2` | 空 | `_low=0.6` / `_high=1.2` / `_kind=range`（**绝不取中值**） |
+| `≤0.02` | `0.02` | `_bound=upper` |
+| `≥530` | `530` | `_bound=lower` |
+| `117:1` | `117` | `_ratio=117:1` |
+| `495/510/540（三级）` | 空 | `_note=原串` / `_kind=multi_stage` |
+| `室温` | 空 | `_note=原串` / `_kind=text` |
+
+每行生成 `_row_key`（DOI + 合金牌号 + 状态，缺哪列用哪列），报告 `duplicate_keys`；
+0 占比 ≥80% 的列只列进 `high_zero_columns` 报告，**不擅自改值、不删列**。
+逐字段空值归因（`audit_missing`）区分「原文未报道/未召回 / 量纲拦截 / 常识拦截 /
+引文未核验 / at.% 隔离 / 单位换算 / 工艺卡未匹配」。
+
+行为边界（CSV / 新建表 / 已有表三条路径都实测过）：
+
+- **CSV 下载**：表头含全部标记列与 `_row_key`，报告摘要走 `X-Modeling-Report`。
+- **写入新建 Excel**：按同样的表头建表，标记列一并写入。
+- **写入已有 Excel**：仍按目标表表头定位列（`_map_rows_to_headers`），目标表里没有的
+  标记列**不会落表**——目标表的表头是契约，程序不会擅自加列；完整报告（含逐字段
+  空值归因）在返回的 JSON body 里。
+- **不勾选时普通导出逐字节不变**（自测有断言守着）。
+
+> 实现注：报告里的中文列名/归因原因不能直接塞 HTTP 头（Starlette 只接受 latin-1，
+> 曾实测直接 500）。`_header_json()` 用 `ensure_ascii` 写成 `\uXXXX`（前端 `JSON.parse`
+> 自动还原），超限时**整键丢弃** `missing_audit` 明细，而不是按字符硬截成半截 JSON。
+> 另外，一列里区间/界限写得多时不能只按「纯数字占比」判列（曾导致最该拆的列被
+> 当成文本列整列跳过），现在按「能否显式化」判定。
 
 ### 行级常识校验：物理不可能才删，可疑只标注
 
@@ -704,6 +783,12 @@ my_venv\Scripts\python.exe -m rag.cli fill --schema data\schemas\my.yaml --excel
 同时，工艺/性能字段有了物理范围校验（`extract.quantity_ranges`）：时效温度=1、固溶温度=6
 这类"把小时数写成温度"的值会被删掉并说明原因，不再原样落进表里。
 
+补不进去也有明确归因，空工艺列到底是"文献没写"还是"没匹配上"可以直接查：
+`unmatched_reasons` 分 `no_routes` / `no_alloy_label` / `routes_without_label` /
+`multi_route_conflict` / `single_route_label_mismatch`；`skipped_reasons` 分
+`quote_unverified` / `field_not_in_card` / `empty_raw` / `quantity_rejected` /
+`already_filled`。两者都随抽取结果返回，不用再猜。
+
 **关于"填充率 95%"要说清楚**：分母里包含"文献根本没报告"的字段。以 14 列的表为例，
 成分列在文献给了成分表时可以达到 95% 以上；工艺列在该文献确实报告了工艺时可以做到很高，
 但如果文章只写"T6 处理"而没给参数，任何方法都填不出来（除非允许编造）；
@@ -721,13 +806,15 @@ my_venv\Scripts\python.exe -m rag.cli fill --schema data\schemas\my.yaml --excel
 | 步骤 | 做什么 | 是否用模型 |
 |---|---|---|
 | 样品级继承 | 同（文献, 标签）内，把成分/牌号补到缺的记录上（成分是样品属性，不是条件属性） | 不用 |
+| 同篇母合金继承 | 成分表写 `Base alloy`、性能表写 `T6/S1–S6` 时，全篇只有**一个成分签名**就继承给所有记录；多母合金只在编号核心唯一命中时继承，歧义留空不猜 | 不用 |
 | 标签对齐 | `AA6082` 与 `6082` 这类先按规则匹配（去厂牌前缀、数字核心相等、互相包含） | 规则先行 |
 | 标签对齐（兜底） | 规则匹配不上的，让模型输出一张**只有映射关系**的小 JSON，判断不了写 null | 每篇 1 次 |
 | 按条件成形 | 一个样品有多个工艺条件时各占一行，成分复制到每一行；同名但成分不同的按不同样品拆开 | 不用 |
 
 关键取舍：**同名但成分不同的记录不会被强行合并**（那多半是两张表里同名不同样品），而是拆成
 两行；判断不了的标签一律留空不硬配。成形前后可以在结果面板标题旁看到「成形 979 -> 954 行」，
-鼠标悬停能看到继承补了多少格、规则/模型各连上几条、有多少没匹配。
+鼠标悬停能看到继承补了多少格、规则/模型各连上几条、有多少没匹配；其中 `doc_master`
+单列统计「全篇唯一母合金 / 编号前缀命中 / 歧义留空」各多少，用来定位跨表代号指代丢失造成的空成分。
 
 ### 多轮定向补全：把首轮漏掉的字段再找一遍
 
@@ -912,3 +999,33 @@ python run.py fill --workers 3                     # 并发 3
 **随时可以停**：抽取中界面会出现「■ 停止」按钮，点它之后正在跑的几块收尾即停，
 **已抽完的部分照常返回**，不会白等几十分钟。命令行用 `Ctrl+C`（界面走的是同一个
 `should_stop` 回调，语义一致）。
+
+---
+
+## 十二、批量抽取与断点续跑
+
+Web 界面一次任务把本批所有块混在一起，跑到一半断线就只剩 `last_extract.json` 那一批。
+`scripts/batch_extract.py` 把粒度降到**单篇文献**：
+
+```bat
+my_venv\Scripts\python.exe scripts\batch_extract.py --out batch_out --limit 10
+my_venv\Scripts\python.exe scripts\batch_extract.py --out batch_out --limit 10 --resume
+my_venv\Scripts\python.exe scripts\batch_extract.py --out batch_out --summary-only
+```
+
+- 每篇抽完立刻落 `doc_0001.json`，状态写 `_done.json`；`--resume` 跳过已完成的，
+  **失败的文献进失败清单**（不会被当成完成而跳过），最后 `_summary.json` 汇总记录数 /
+  字段数 / 失败清单。
+- `--out` 指定输出目录，**不写 `data/output`**；只落 JSON，不自动写用户的 Excel。
+- `--local` 只在内存里把 LLM 切到本机 LM Studio，不改 `config.yaml`；
+  `--docs` 可指定文献 id，`--mode` / `--max-chunks` / `--workers` 同 `run.py fill`。
+
+提示词或规则改动先用基准脚本验证，别直接改完就上量：
+
+```bat
+my_venv\Scripts\python.exe scripts\bench_extract.py --tag before --local --prompt-file old_prompt.txt
+my_venv\Scripts\python.exe scripts\bench_extract.py --tag after --local
+my_venv\Scripts\python.exe scripts\bench_extract.py --compare before.json after.json
+```
+
+结果默认写系统临时目录（可用 `--out` 改），不污染 `data/output`。设计要点与实测结论见第三节第 7 小节。

@@ -235,6 +235,7 @@ def _extract_payload(res: dict, excel_path: str | None) -> dict:
                    "hash": (sdef.schema_hash if sdef else "")},
         "schema_groups": ([g.to_dict() for g in sdef.groups] if sdef else []),
         "dropped": res.get("dropped", []),
+        "units": res.get("units"),
         "process_card": res.get("process_card"),
         "join": res.get("join"),
         "rounds": (_save_rounds_log(res["rounds"]) if isinstance(res.get("rounds"), dict)
@@ -854,6 +855,7 @@ class ExportReq(BaseModel):
     format: str = "csv"              # csv | xlsx
     excel_path: str | None = None    # xlsx 必填；文件不存在则新建，存在则追加（带备份+diff）
     clean: dict | None = None        # 清洗开关，见 _clean_opts
+    modeling: bool = False           # 建模视图：区间/界限/补0 显式化 + 唯一键 + 空值归因
 
 
 def _clean_opts(raw: dict | None) -> dict:
@@ -1009,6 +1011,31 @@ def _map_rows_to_headers(rows: list[dict], specs: dict,
     return mapped, sorted(set(mapping)), sorted(skipped)
 
 
+def _header_json(obj, drop: tuple[str, ...] = (), limit: int = 1800) -> str:
+    """把报告编码成能放进 HTTP 响应头的 JSON。
+
+    Starlette 要求头值是 latin-1，报告里的中文列名/空值归因会直接触发
+    UnicodeEncodeError -> 500。ensure_ascii 把中文写成 \\uXXXX（前端 JSON.parse
+    会自动还原），才是真正可传的形式。
+
+    报告可能几 KB：超限时按调用方给的优先级**整键丢弃大明细**，保证头里始终是
+    一段合法、完整的 JSON；不用 [:2000] 硬截，那样会把 JSON 切成半截字符串。
+    """
+    def enc(o):
+        return json.dumps(o, ensure_ascii=True, separators=(",", ":"))
+
+    if not isinstance(obj, dict):
+        return enc(obj)
+    data = dict(obj)
+    s = enc(data)
+    for k in drop:
+        if len(s) <= limit:
+            break
+        data.pop(k, None)
+        s = enc(data)
+    return s if len(s) <= limit else enc({"truncated": True})
+
+
 @app.post("/api/export")
 def export_data(req: ExportReq):
     """导出 CSV / Excel（含基础清洗）。"""
@@ -1043,6 +1070,20 @@ def export_data(req: ExportReq):
         rows, report = clean_rows(rows, rules, unit_map)
 
         headers = _ordered_headers(rows, specs)
+
+        # ---- 建模视图：值域显式化 + 唯一键 + 空值归因 ----
+        # 只在 req.modeling=True 时启用，普通导出行为逐字节不变。
+        modeling_report = None
+        if req.modeling and rows:
+            from ..export_modeling import audit_missing, to_modeling_rows
+            rows, mrep = to_modeling_rows(rows, headers)
+            mrep["missing_audit"] = audit_missing(recs, specs)
+            modeling_report = mrep
+            headers = list(headers) + [h for h in mrep["marker_columns"]
+                                       if h not in headers]
+            if "_row_key" in rows[0] and "_row_key" not in headers:
+                headers.append("_row_key")
+            report = {**report, "modeling": modeling_report}
 
         # ---- 补余量列 ----
         # 铝合金文献的成分表不列 Al（Al 是余量），模板删掉 Al 字段后导出就没有这一列。
@@ -1079,10 +1120,13 @@ def export_data(req: ExportReq):
                 iter([data]), media_type="text/csv; charset=utf-8",
                 headers={
                     "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
-                    "X-Clean-Report": json.dumps(report, ensure_ascii=False)[:2000],
+                    "X-Clean-Report": _header_json(report),
                     "X-Rows": str(len(rows)),
                     "X-Deduped": str(deduped),
                     "X-Balance-Added": "1" if balance_added else "0",
+                    "X-Modeling": "1" if modeling_report else "0",
+                    "X-Modeling-Report": _header_json(
+                        modeling_report, drop=("missing_audit",)) if modeling_report else "",
                 })
 
         if req.format != "xlsx":
@@ -1102,6 +1146,7 @@ def export_data(req: ExportReq):
                     "written_cells": wres["written_cells"], "column_mapping": [],
                     "skipped_columns": [],
                     "balance_added": balance_added,
+                    "modeling_report": modeling_report,
                     "clean_report": report, "schema": sdef.to_dict()}
 
         tgt = excel_target()(target, cfg.load())
@@ -1115,6 +1160,7 @@ def export_data(req: ExportReq):
                     "written_cells": wres["written_cells"], "column_mapping": [],
                     "skipped_columns": [],
                     "balance_added": balance_added,
+                    "modeling_report": modeling_report,
                     "clean_report": report, "schema": sdef.to_dict()}
 
         # 关键一步：把「模板列名」换成「目标表真实列名」
@@ -1160,6 +1206,7 @@ def export_data(req: ExportReq):
                 "duplicate_of_existing": dup_of_existing,
                 "coverage": coverage,
                 "balance_added": balance_added,
+                "modeling_report": modeling_report,
                 "clean_report": report, "schema": sdef.to_dict()}
     except Exception as e:
         return _err(e)

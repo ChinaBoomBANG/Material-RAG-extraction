@@ -184,40 +184,72 @@ def pick_route(rec_alloy: str, routes: list[dict]) -> tuple[dict | None, str]:
     return None, ""
 
 
+def _unmatched_reason(rec_alloy: str, routes: list[dict]) -> str:
+    """工艺卡片匹配不上记录的原因分类，用于指导"工艺列为什么还是空的"。"""
+    a = _norm_label(rec_alloy)
+    if not routes:
+        return "no_routes"                 # 这篇没抽出任何工艺路线
+    if not a:
+        return "no_alloy_label"           # 记录没有牌号，无法绑定路线
+    labels = [_norm_label(r.get("label")) for r in routes]
+    if not any(labels):
+        return "routes_without_label"     # 卡片没写牌号，只有一条本可全篇套用
+    if len(routes) > 1:
+        return "multi_route_conflict"     # 多条路线且牌号对不上，不敢选
+    return "single_route_label_mismatch"  # 唯一路线但牌号明确不同
+
+
 def apply_card(records: list, routes: list[dict], roles: dict[str, str]) -> dict:
     """把工艺卡片补进缺工艺的记录：只填空、不覆盖、不猜。"""
     from ..models import Evidence, FieldValue
 
     stats = {"filled": 0, "records_touched": 0, "per_alloy": 0,
-             "paper_level": 0, "unmatched": 0, "unverified": 0}
+             "paper_level": 0, "unmatched": 0, "unverified": 0,
+             "unmatched_reasons": {}, "skipped_reasons": {}}
     if not routes or not roles:
+        # 卡片没建出来时，每条记录都算 unmatched，且原因统一为 no_routes
+        stats["unmatched"] = len(records)
+        if records:
+            stats["unmatched_reasons"]["no_routes"] = len(records)
         return stats
     for rec in records:
         route, how = pick_route(getattr(rec, "alloy", "") or "", routes)
         if route is None:
             stats["unmatched"] += 1
+            why = _unmatched_reason(getattr(rec, "alloy", "") or "", routes)
+            stats["unmatched_reasons"][why] = stats["unmatched_reasons"].get(why, 0) + 1
             continue
         touched = False
+
+        def _skip(why: str) -> None:
+            stats["skipped_reasons"][why] = stats["skipped_reasons"].get(why, 0) + 1
+
         for role, spec_key in roles.items():
             f = (route.get("fields") or {}).get(role)
             if not f or not f.get("verified"):
                 if f:
                     stats["unverified"] += 1
+                    _skip("quote_unverified")
+                else:
+                    _skip("field_not_in_card")
                 continue
             raw = str(f.get("raw") or "").strip()
             if not raw:
+                _skip("empty_raw")
                 continue
             # 卡片里的值同样要过量纲校验（"时效温度 = 1 h" 一律不写）
             num = _num(raw)
             if num is not None and quantity_issue(role, num, f.get("quote", "")):
                 stats["unverified"] += 1
+                _skip("quantity_rejected")
                 continue
             short = spec_key.split(".", 1)[1] if "." in spec_key else spec_key
             group = spec_key.split(".", 1)[0] if "." in spec_key else "properties"
             bucket = {"composition": rec.composition, "process": rec.process,
                       "microstructure": rec.microstructure}.get(group, rec.properties)
             if short in bucket and getattr(bucket[short], "value", None) not in (None, ""):
-                continue                      # 已有值一律不动
+                _skip("already_filled")       # 已有值一律不动
+                continue
             ev = Evidence(quote=f.get("quote", ""), doc_name=route.get("doc", ""),
                           verified=True)
             bucket[short] = FieldValue(value=raw, unit="", evidence=ev,
@@ -289,7 +321,8 @@ def apply_process_cards(llm, store, records: list, specs: dict, conf: dict,
     cache = _load_cache(conf) if use_cache else {}
     total = {"filled": 0, "records_touched": 0, "per_alloy": 0,
              "paper_level": 0, "unmatched": 0, "unverified": 0,
-             "cards": 0, "docs": len(docs)}
+             "cards": 0, "docs": len(docs),
+             "unmatched_reasons": {}, "skipped_reasons": {}}
     for doc_name in docs:
         doc_id = _doc_id_of(store, doc_name)
         key = _key(doc_id or doc_name, model)
@@ -307,6 +340,9 @@ def apply_process_cards(llm, store, records: list, specs: dict, conf: dict,
         for k in ("filled", "records_touched", "per_alloy", "paper_level",
                   "unmatched", "unverified"):
             total[k] += st[k]
+        for k in ("unmatched_reasons", "skipped_reasons"):
+            for why, n in (st.get(k) or {}).items():
+                total[k][why] = total[k].get(why, 0) + n
     total["roles"] = sorted(roles)
     return total
 

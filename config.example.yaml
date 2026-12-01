@@ -130,7 +130,15 @@ extract:
     hardness:      [0, 2000]      # 硬度 HV/HB
     elongation:    [0, 100]       # 延伸率 %
 
+  # 单位/量纲后处理：模型只转录，换算一律由确定性代码完成并标注来源。
+  # at_pct: convert = at.% 与 wt.% 主表隔离 + 换算值另存 wt_equiv（不写入主列）；
+  #         blank   = 只留空+标注，完全不做换算（最保守）。
+  unit_conversion:
+    enabled: true
+    at_pct: convert
+
   sec_per_chunk: 60               # 首次预估用（无实测值时）。跑过一次后以实测墙钟为准。
+
   max_records_per_chunk: 20       # 单块最多输出多少条记录。数据集范围表动辄几十行，
                                   # 不设上限时模型会一直生成直到撞 max_tokens，单块可达数分钟。
   max_pages_per_run: 0            # 0 = 不限；>0 时只处理前 N 页（调试用）
@@ -165,9 +173,13 @@ extract:
   join:
     enabled: true
     inherit: true                 # 样品级继承（成分/牌号），确定性、零成本
+    doc_master: true              # 同篇仅一个母合金时，成分继承给全篇所有记录
+                                  # （补的是「成分表 Base alloy / 性能表 T6、S1-S6」这类跨表丢失）
+    doc_master_prefix: true       # 多母合金时允许按编号核心唯一匹配（6082-T6 -> 6082）
     link_labels: true             # 标签对齐（表连接）
     llm_link: true                # 规则匹配不上的交给模型（每篇 1 次小调用）
     max_calls: 200                # 标签对齐的调用上限
+
   # 行级常识校验：物理上不可能的行剔除（抗拉<屈服、延伸率超 0~60、硬度与强度差一个数量级），
   # 可疑但可能真实的（T6 却低屈服、塑性强度组合异常）只标注、不删。
   row_checks:

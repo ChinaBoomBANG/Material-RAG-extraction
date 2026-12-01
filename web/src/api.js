@@ -62,11 +62,14 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(url), 5000)
     let report = null
     try { report = JSON.parse(res.headers.get('X-Clean-Report') || 'null') } catch (e) { /* ignore */ }
+    let modelingReport = null
+    try { modelingReport = JSON.parse(res.headers.get('X-Modeling-Report') || 'null') } catch (e) { /* ignore */ }
     return {
       filename: name,
       rows: Number(res.headers.get('X-Rows') || 0),
       deduped: Number(res.headers.get('X-Deduped') || 0),
       report,
+      modeling_report: modelingReport,
     }
   },
   ingest: (payload) => post('/api/ingest', payload),

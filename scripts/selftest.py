@@ -2001,6 +2001,337 @@ def t_persist(tmp) -> None:
         webapp._log = old_log
 
 
+# ---------------------------------------------------------------- 31. 单位/量纲后处理
+
+def t_units() -> None:
+    print("\n[31] 单位换算与 at.% 隔离（模型只转录，算术全由代码做）")
+    from rag.extract.units import (at_to_wt, detect_at_pct, time_field_from_quote,
+                                   to_hours)
+    from rag.extract.conditioning import condition_record
+    from rag.models import Evidence, FieldValue, MaterialRecord
+
+    check("30 min -> 0.5 h", to_hours(30, "min")[0] == 0.5)
+    check("3600 s -> 1 h", to_hours(3600, "s")[0] == 1.0)
+    check("2 d -> 48 h", to_hours(2, "d")[0] == 48.0)
+    check("已是 h 不换算", to_hours(8, "h")[0] == 8.0)
+    check("认不出的单位返回 None（不猜）", to_hours(5, "furlong")[0] is None)
+
+    check("引文 at.% 被识别", detect_at_pct("Al-0.85Si-0.80Mg at.%"))
+    check("同时写了 wt.% 不算 at.%", not detect_at_pct("Mg 0.8 at.% -> 0.9 wt.%"))
+    check("从引文抠出 min 单位", time_field_from_quote("aged for 30 min at 175 C") == "min")
+
+    wt, why = at_to_wt({"Si": 0.85, "Mg": 0.80})
+    check("at.% 二元成分可换算且 Al 反推为余量",
+          "Al" in wt and abs(sum(wt.values()) - 100.0) < 0.01,
+          f"{wt} / {why}")
+    bad, why2 = at_to_wt({"Si": 60.0, "Mg": 60.0})
+    check("原子分数超 100% 拒绝换算（不编数）", bad == {}, why2)
+    few, why3 = at_to_wt({"Si": 0.85})
+    check("Al 余量占比不合理时拒绝换算", few == {}, why3)
+
+    # 记录级：min -> h 换算，且 provenance 可追溯
+    rec = MaterialRecord(alloy="6082", source_doc="p.pdf")
+    rec.process["aging_time"] = FieldValue(
+        value=30, unit="h", parsed={"kind": "single", "value": 30, "raw": "30"},
+        evidence=Evidence(quote="aged for 30 min at 175 C", verified=True))
+    st = condition_record(rec, {"extract": {"unit_conversion": {"enabled": True}}})
+    check("时间列 min 被程序换算成 h",
+          st["time_converted"] == 1 and rec.process["aging_time"].value == 0.5,
+          f"{st} / {rec.process['aging_time'].value}")
+    check("换算值带 provenance，原 raw 保留",
+          rec.process["aging_time"].parsed.get("provenance") == "unit-converted"
+          and rec.process["aging_time"].parsed.get("raw") == "30")
+    check("换算说明写进 warnings",
+          any("程序换算" in w for w in rec.warnings))
+
+    # 记录级：at.% 与 wt.% 主表隔离，换算值另存不覆盖
+    rec2 = MaterialRecord(alloy="X", source_doc="q.pdf")
+    rec2.composition["Si"] = FieldValue(
+        value=0.85, unit="wt.%", parsed={"kind": "single", "value": 0.85, "raw": "0.85"},
+        evidence=Evidence(quote="Al-0.85Si-0.80Mg at.%", verified=True))
+    rec2.composition["Mg"] = FieldValue(
+        value=0.80, unit="wt.%", parsed={"kind": "single", "value": 0.80, "raw": "0.80"},
+        evidence=Evidence(quote="Al-0.85Si-0.80Mg at.%", verified=True))
+    st2 = condition_record(rec2, {"extract": {"unit_conversion": {
+        "enabled": True, "at_pct": "convert"}}})
+    check("at.% 成分被隔离，主列不再混入 wt.% 数值",
+          st2["at_pct_fields"] == 2 and rec2.composition["Si"].value is None
+          and rec2.composition["Si"].unit == "at.%", str(st2))
+    check("at.% 换算值另存 wt_equiv（不写回 value）",
+          st2["at_pct_converted"]
+          and isinstance(rec2.composition["Si"].parsed.get("wt_equiv"), float))
+    check("at.% 原值仍可追溯",
+          rec2.composition["Si"].parsed.get("at_pct_original") == 0.85)
+
+    rec3 = MaterialRecord(alloy="Y", source_doc="r.pdf")
+    rec3.composition["Si"] = FieldValue(
+        value=0.85, unit="wt.%", parsed={"kind": "single", "value": 0.85, "raw": "0.85"},
+        evidence=Evidence(quote="Al-0.85Si at.%", verified=True))
+    st3 = condition_record(rec3, {"extract": {"unit_conversion": {
+        "enabled": True, "at_pct": "blank"}}})
+    check("at_pct=blank 时只留空不换算",
+          st3["at_pct_fields"] == 1 and not st3["at_pct_converted"]
+          and rec3.composition["Si"].value is None, str(st3))
+
+    rec4 = MaterialRecord(alloy="Z", source_doc="s.pdf")
+    rec4.properties["hardness_HV"] = FieldValue(
+        value=95, unit="HV", parsed={"kind": "single", "value": 95, "raw": "95"},
+        evidence=Evidence(quote="Brinell hardness HB 95", verified=True))
+    st4 = condition_record(rec4, {"extract": {"unit_conversion": {"enabled": True}}})
+    check("HB 值被从 HV 列分流到 HB 列",
+          st4["hardness_moved"] == 1
+          and "hardness_HV" not in rec4.properties
+          and rec4.properties.get("hardness_HB") is not None, str(st4))
+
+
+# ---------------------------------------------------------------- 32. 跨表母合金继承
+
+def t_doc_master() -> None:
+    print("\n[32] 同篇唯一母合金 -> 全篇成分继承（跨表指代丢失）")
+    from rag.extract.join import inherit_doc_master, run_join
+    from rag.models import Evidence, FieldValue, MaterialRecord
+
+    def comp(**kw):
+        return {k: FieldValue(value=v, unit="wt.%",
+                              evidence=Evidence(quote=f"{k} {v}", verified=True))
+                for k, v in kw.items()}
+
+    # 场景：Table 1 给 Base alloy 成分，后文表格用 T6 / S1 / S2 报性能
+    base = MaterialRecord(alloy="Base alloy", source_doc="p.pdf", row_label="Base alloy")
+    base.composition = comp(Si=1.1, Mg=0.8)
+    t6 = MaterialRecord(alloy="T6", source_doc="p.pdf", row_label="T6")
+    t6.properties["YS"] = FieldValue(value=280, unit="MPa")
+    s1 = MaterialRecord(alloy="S1", source_doc="p.pdf", row_label="S1")
+    s1.properties["UTS"] = FieldValue(value=320, unit="MPa")
+    s2 = MaterialRecord(alloy="S2", source_doc="p.pdf", row_label="S2")
+    s2.properties["UTS"] = FieldValue(value=310, unit="MPa")
+
+    st = inherit_doc_master([base, t6, s1, s2])
+    check("单母合金时全篇继承，3 条性能记录都拿到成分",
+          st["single_master"] == 1 and st["records"] == 3
+          and all(r.composition.get("Si") is not None for r in (t6, s1, s2)), str(st))
+    check("继承标记 provenance 可追溯",
+          all(r.composition["Si"].parsed.get("provenance") == "inherit-doc-master"
+              for r in (t6, s1, s2)))
+    check("继承不改原记录的值（只填空）", base.composition["Si"].value == 1.1)
+
+    # run_join 要用**全新的**记录：上面那组已被 inherit_doc_master 就地填过成分，
+    # 复用会让 doc_master 统计恒为 0（这里测的是接线，不是幂等性）。
+    base2 = MaterialRecord(alloy="Base alloy", source_doc="p.pdf", row_label="Base alloy")
+    base2.composition = comp(Si=1.1, Mg=0.8)
+    t6_2 = MaterialRecord(alloy="T6", source_doc="p.pdf", row_label="T6")
+    t6_2.properties["YS"] = FieldValue(value=280, unit="MPa")
+    s1_2 = MaterialRecord(alloy="S1", source_doc="p.pdf", row_label="S1")
+    s1_2.properties["UTS"] = FieldValue(value=320, unit="MPa")
+    rows, jst = run_join([base2, t6_2, s1_2], llm=None,
+                         conf={"extract": {"join": {"enabled": True,
+                                                    "doc_master": True}}})
+    check("run_join 带出 doc_master 统计",
+          "doc_master" in jst and jst["doc_master"]["records"] >= 2,
+          str(jst.get("doc_master")))
+    check("成形后每个状态各占一行且都带成分",
+          len(rows) >= 2 and all(r.composition.get("Si") is not None for r in rows),
+          f"rows={len(rows)}")
+
+    # 场景：两个不同母合金 + 状态代号 -> 只在编号唯一命中时继承，否则不猜
+    a = MaterialRecord(alloy="6082", source_doc="q.pdf")
+    a.composition = comp(Si=1.0, Mg=0.6)
+    b = MaterialRecord(alloy="6005", source_doc="q.pdf")
+    b.composition = comp(Si=0.7, Mg=0.5)
+    p1 = MaterialRecord(alloy="6082-T6", source_doc="q.pdf")
+    p1.properties["YS"] = FieldValue(value=290, unit="MPa")
+    p2 = MaterialRecord(alloy="Peak-aged", source_doc="q.pdf")
+    p2.properties["YS"] = FieldValue(value=300, unit="MPa")
+    st2 = inherit_doc_master([a, b, p1, p2], prefix_match=True)
+    check("多母合金：6082-T6 按编号唯一命中 6082",
+          p1.composition.get("Si") is not None
+          and p1.composition["Si"].value == 1.0, str(st2))
+    check("多母合金：无编号的状态代号留空不猜",
+          not _has_comp(p2) and st2["ambiguous"] >= 1, str(st2))
+
+    st3 = inherit_doc_master([a, b, p2], prefix_match=False)
+    check("关闭前缀匹配时多母合金全部留空",
+          st3["ambiguous"] >= 1 and st3["filled"] == 0, str(st3))
+
+
+def _has_comp(rec) -> bool:
+    return any(getattr(v, "value", None) not in (None, "")
+               for v in (rec.composition or {}).values())
+
+
+# ---------------------------------------------------------------- 33. 建模导出层
+
+def t_modeling_export() -> None:
+    print("\n[33] 建模导出层：值域显式化 + 唯一键 + 空值归因")
+    from rag.export_modeling import audit_missing, normalize_cell, to_modeling_rows
+
+    check("区间拆 low/high，不取中值",
+          normalize_cell("0.6–1.2", "Mg")[0] is None
+          and normalize_cell("0.6–1.2", "Mg")[1]["_low"] == 0.6
+          and normalize_cell("0.6–1.2", "Mg")[1]["_high"] == 1.2)
+    check("上界保留数值 + bound 标记",
+          normalize_cell("≤0.02", "Fe")[0] == 0.02
+          and normalize_cell("≤0.02", "Fe")[1]["_bound"] == "upper")
+    check("下界标记 lower",
+          normalize_cell("≥530", "T")[1]["_bound"] == "lower")
+    check("比值取主数值并留原串",
+          normalize_cell("117:1", "R")[0] == 117.0
+          and normalize_cell("117:1", "R")[1]["_ratio"] == "117:1")
+    check("多级工艺不压成单值",
+          normalize_cell("495/510/540（三级）", "T")[0] is None
+          and normalize_cell("495/510/540（三级）", "T")[1]["_kind"] == "multi_stage")
+    check("文字不猜测，原样留痕",
+          normalize_cell("室温", "T")[0] is None
+          and normalize_cell("室温", "T")[1]["_note"] == "室温")
+
+    rows = [
+        {"DOI": "10.1/a", "合金牌号": "6082", "状态": "T6", "Mg": 0.9, "Si": "0.6–1.2",
+         "Fe": "≤0.18", "屈服强度(Mpa)": 280, "硬度(HV)": 95},
+        {"DOI": "10.1/a", "合金牌号": "6082", "状态": "T6", "Mg": 0.9, "Si": 1.1,
+         "Fe": 0.15, "屈服强度(Mpa)": 285, "硬度(HV)": 97},
+        {"DOI": "10.1/b", "合金牌号": "6061", "状态": "T4", "Mg": 1.0, "Si": 0.6,
+         "Fe": 0.2, "屈服强度(Mpa)": 150, "硬度(HV)": 60},
+    ]
+    out, rep = to_modeling_rows(rows)
+    check("数值列不再有文本残留",
+          all(r.get("Si") is None or isinstance(r["Si"], (int, float)) for r in out)
+          and all(r.get("Fe") is None or isinstance(r["Fe"], (int, float)) for r in out),
+          str(rep["converted"]))
+    check("区间生成 low/high 标记列",
+          "Si_low" in rep["marker_columns"] and "Si_high" in rep["marker_columns"]
+          and out[0].get("Si_low") == 0.6 and out[0].get("Si_high") == 1.2)
+    check("界限生成 bound 标记列",
+          "Fe_bound" in rep["marker_columns"] and out[0].get("Fe_bound") == "upper")
+    check("每行带唯一键，重复键被如实报告",
+          all("_row_key" in r for r in out) and rep["duplicate_keys"] == 1,
+          str(rep["duplicate_keys"]))
+    check("原行未被修改（无损）", rows[0]["Si"] == "0.6–1.2")
+
+    # 补 0 列识别
+    zero_rows = [{"Zr": 0, "Mg": 0.8} for _ in range(30)]
+    zero_rows[0]["Zr"] = 0.12
+    _o, zrep = to_modeling_rows(zero_rows)
+    check("疑似补 0 列写进报告（不擅自改值）",
+          "Zr" in zrep["high_zero_columns"] and "Mg" not in zrep["high_zero_columns"],
+          str(zrep["high_zero_columns"]))
+
+    # 空值归因
+    from rag.extract.schema import build_schema_from_headers
+    from rag.models import FieldValue, MaterialRecord
+    specs = build_schema_from_headers(["合金牌号", "Mg", "Si", "屈服强度(Mpa)"])["specs"]
+    rec = MaterialRecord(alloy="6082", source_doc="p.pdf", warnings=[
+        "量纲校验：字段 process.solution_temp 值 1 越界（已删除该字段，未写入记录）"])
+    rec.composition["Mg"] = FieldValue(value=0.9, unit="wt.%")
+    audit = audit_missing([rec], specs)
+    check("空值归因能区分拦截与原文未报道",
+          audit["reasons_total"].get("量纲拦截", 0) >= 1
+          and audit["per_field"]["Si"]["missing"] >= 1, str(audit["reasons_total"]))
+
+    # 回归：区间/上限密集的列曾被"纯数字占比 <60%"误判成文本列，整列规范化被跳过
+    from rag.export_modeling import _looks_numeric, _numeric_columns
+    check("区间/界限/比值也算数值型，纯文本不算",
+          _looks_numeric(0.62) and _looks_numeric("0.6-1.2")
+          and _looks_numeric("<=0.02") and _looks_numeric("117:1")
+          and not _looks_numeric("室温") and not _looks_numeric(""))
+    dense = [{"Si": "0.6-1.2", "Mg": 0.9},
+             {"Si": "<=0.02", "Mg": 0.8},
+             {"Si": "1.0-1.4", "Mg": 1.0}]
+    check("整列都是区间/界限时仍识别为数值列",
+          "Si" in _numeric_columns(dense, ["Si", "Mg"]))
+    _dense_out, dense_rep = to_modeling_rows(dense)
+    check("密集区间列真的被拆出 low/high/bound",
+          dense_rep["converted_cells"] >= 3
+          and "Si_low" in dense_rep["marker_columns"],
+          str(dense_rep["converted"]))
+
+    # 回归：含中文的报告头必须 ASCII 安全；超限时整键丢弃明细而不是硬截半截 JSON
+    from rag.web.app import _header_json
+    hdr = _header_json({"列": "合金牌号", "原因": "原文未报道/未召回", "n": 1})
+    check("中文报告头全 ASCII 且可还原",
+          all(ord(c) < 128 for c in hdr)
+          and json.loads(hdr)["列"] == "合金牌号"
+          and json.loads(hdr)["原因"] == "原文未报道/未召回")
+    big = _header_json({"missing_audit": {"x": list(range(500))},
+                        "converted_cells": 4}, drop=("missing_audit",), limit=200)
+    check("超限时按键丢弃明细，仍是合法 JSON",
+          json.loads(big).get("converted_cells") == 4
+          and "missing_audit" not in json.loads(big))
+    tiny = _header_json({"a": "中" * 500}, limit=20)
+    check("极端超限退化为 truncated 标记",
+          json.loads(tiny) == {"truncated": True})
+
+
+# ---------------------------------------------------------------- 34. 工艺卡归因
+
+def t_card_reasons() -> None:
+    print("\n[34] 工艺卡 unmatched 原因分类")
+    from rag.extract.process_card import _unmatched_reason, apply_card, pick_route
+    from rag.models import FieldValue, MaterialRecord
+
+    check("无路线 -> no_routes", _unmatched_reason("6082", []) == "no_routes")
+    check("无牌号 -> no_alloy_label",
+          _unmatched_reason("", [{"label": "6082", "fields": {}}]) == "no_alloy_label")
+    check("多路线冲突 -> multi_route_conflict",
+          _unmatched_reason("9999", [{"label": "6082", "fields": {}},
+                                     {"label": "6061", "fields": {}}])
+          == "multi_route_conflict")
+    check("单路线牌号不符 -> single_route_label_mismatch",
+          _unmatched_reason("9999", [{"label": "6082", "fields": {}}])
+          == "single_route_label_mismatch")
+    check("唯一路线可用全篇兜底",
+          pick_route("9999", [{"label": "6082", "fields": {}}])[1] == "paper-level")
+
+    rec = MaterialRecord(alloy="9999", source_doc="p.pdf")
+    st = apply_card([rec], [{"label": "6082", "fields": {}},
+                            {"label": "6061", "fields": {}}],
+                    {"aging_temp": "process.aging_temp"})
+    check("apply_card 报出 unmatched_reasons",
+          st["unmatched"] == 1
+          and st["unmatched_reasons"].get("multi_route_conflict") == 1, str(st))
+    st2 = apply_card([MaterialRecord(alloy="X", source_doc="p.pdf")], [],
+                     {"aging_temp": "process.aging_temp"})
+    check("卡片为空时统一归因 no_routes",
+          st2["unmatched_reasons"].get("no_routes") == 1, str(st2))
+
+    # 字段级 skipped 原因
+    rec3 = MaterialRecord(alloy="6082", source_doc="p.pdf")
+    rec3.process["aging_temp"] = FieldValue(value=175, unit="°C")
+    st3 = apply_card([rec3], [{"label": "6082", "fields": {
+        "aging_temp": {"raw": "175", "quote": "175 C", "verified": True}}}],
+        {"aging_temp": "process.aging_temp"})
+    check("已有值 -> already_filled",
+          st3["skipped_reasons"].get("already_filled") == 1, str(st3["skipped_reasons"]))
+
+
+# ---------------------------------------------------------------- 35. 批量抽取断点续跑
+
+def t_batch(tmp: str) -> None:
+    print("\n[35] 批量抽取 CLI：逐篇落盘 / 断点续跑 / 失败清单")
+    import importlib.util
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "batch_extract.py")
+    spec = importlib.util.spec_from_file_location("batch_extract", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out = os.path.join(tmp, "batch_out")
+    os.makedirs(out, exist_ok=True)
+    mod._save_done(out, {"a": {"status": "ok", "records": 3, "file": "doc_0001.json"},
+                         "b": {"status": "failed", "error": "timeout"}})
+    done = mod._load_done(out)
+    check("断点状态可持久化并读回", done["a"]["status"] == "ok")
+    check("失败的文献出现在失败清单（不会被当成已完成跳过）",
+          mod._summary(out)["failed_docs"] == ["b"],
+          str(mod._summary(out)))
+
+    with open(os.path.join(out, "doc_0001.json"), "w", encoding="utf-8") as f:
+        json.dump({"doc_id": "a", "records_count": 3, "fields": 12, "records": []}, f)
+    s = mod._summary(out)
+    check("汇总按逐篇文件统计记录数/字段数",
+          s["docs_written"] == 1 and s["records"] == 3 and s["fields"] == 12, str(s))
+    check("输出落在临时目录，不写 data/output",
+          os.path.commonpath([os.path.abspath(out), os.path.abspath(tmp)]) == os.path.abspath(tmp))
+
+
 def main() -> int:
     tmp = tempfile.mkdtemp(prefix="ragtest_")
     try:
@@ -2034,6 +2365,11 @@ def main() -> int:
         t_shape_infer()
         t_row_checks()
         t_persist(tmp)
+        t_units()
+        t_doc_master()
+        t_modeling_export()
+        t_card_reasons()
+        t_batch(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

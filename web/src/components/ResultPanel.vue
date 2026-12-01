@@ -38,12 +38,29 @@ const joinText = computed(() => {
 const joinTitle = computed(() => {
   const j = joinStats.value || {}
   const inh = j.inherit || {}
+  const dm = j.doc_master || {}
   const lk = j.link || {}
   const sh = j.shape || {}
   return `表连接与成形：记录 ${j.records_before ?? 0} -> 行 ${j.rows_after ?? 0}；`
-    + `继承补 ${inh.filled ?? 0} 格（${inh.records ?? 0} 条记录）；`
+    + `样品内继承补 ${inh.filled ?? 0} 格（${inh.records ?? 0} 条记录）；`
+    + `同篇唯一母合金继承 ${dm.filled ?? 0} 格（${dm.records ?? 0} 条记录、`
+    + `单母合金 ${dm.single_master ?? 0} 篇、编号唯一命中 ${dm.prefix_linked ?? 0}、歧义留空 ${dm.ambiguous ?? 0}）；`
     + `标签对齐 规则 ${lk.rule_linked ?? 0} / 模型 ${lk.llm_linked ?? 0} / 未匹配 ${lk.unmatched ?? 0}；`
     + `同样品多条件 ${sh.multi_condition ?? 0} 组、同名不同成分拆开 ${sh.split_same_label ?? 0} 组`
+})
+// 单位后处理：min->h 换算、at.% 隔离、硬度分流，都要在界面上能看见
+const units = computed(() => props.result?.units || null)
+const unitsText = computed(() => {
+  const u = units.value
+  if (!u || !u.enabled) return ''
+  const n = (u.time_converted || 0) + (u.at_pct_fields || 0) + (u.hardness_moved || 0)
+  return n ? `单位处理 ${n} 格` : ''
+})
+const unitsTitle = computed(() => {
+  const u = units.value || {}
+  return `单位/量纲后处理：时间 min->h 换算 ${u.time_converted ?? 0} 格；`
+    + `at.% 成分隔离 ${u.at_pct_fields ?? 0} 格（换算另存 ${u.at_pct_converted ?? 0} 格，不写入 wt.% 主列）；`
+    + `硬度制式分流 ${u.hardness_moved ?? 0} 格。全部带 provenance，可追溯`
 })
 // 多轮定向补全：跑了几个轮、补了多少格、有没有收敛
 const rounds = computed(() => props.result?.rounds || null)
@@ -77,6 +94,9 @@ const cleaner = ref({
   trim: true, unicode: true, space_in_number: true, strip_unit: false,
   balance_col: true,   // 补余量列：表里没有 Al 时补一列 Al=Bal.
 })
+// 建模视图：导出时把区间/界限/比值拆成数值+标记列，并给出唯一键与空值归因。
+// 默认关闭——普通导出行为不变。
+const modeling = ref(false)
 
 watch(() => props.result, () => { openRec.value = '' })
 
@@ -138,11 +158,16 @@ async function doExport() {
       records: props.result.records,
       schema_text: props.schemaText || null,
       clean: cleaner.value,
+      modeling: modeling.value,
       excel_path: expFmt.value === 'xlsx' ? (expPath.value.trim() || null) : null,
     }
     if (expFmt.value === 'csv') {
       const r = await api.exportCsv(payload)
+      const m = r.modeling_report
       expMsg.value = `已下载 ${r.filename}（${r.rows} 行${r.deduped ? `，去重 ${r.deduped}` : ''}）\n${cleanSummary(r.report)}`
+        + (m ? `\n建模视图：规范化 ${m.converted_cells} 格、新增 ${m.marker_columns?.length || 0} 个标记列`
+               + (m.duplicate_keys ? `、重复键 ${m.duplicate_keys} 行` : '')
+               + (m.high_zero_columns?.length ? `、疑似补 0 列 ${m.high_zero_columns.join('、')}` : '') : '')
     } else {
       const r = await api.exportXlsx(payload)
       const w = r.write || {}
@@ -172,6 +197,12 @@ async function doExport() {
                        : '') : '')
           + (r.skipped_columns?.length ? `\n跳过（表里没有对应列）：${r.skipped_columns.join('、')}` : '')
           + (r.column_mapping?.length ? `\n列名对齐：${r.column_mapping.join('；')}` : '')
+          + (r.modeling_report
+              ? `\n建模视图：规范化 ${r.modeling_report.converted_cells} 格、`
+                + `新增标记列 ${r.modeling_report.marker_columns?.length || 0} 个`
+                + (r.modeling_report.duplicate_keys
+                    ? `、重复键 ${r.modeling_report.duplicate_keys} 行` : '')
+              : '')
           + `\n${cleanSummary(r.clean_report)}`
       }
     }
@@ -203,6 +234,8 @@ const toggle = (id) => { openRec.value = openRec.value === id ? '' : id }
             :style="{ color: 'var(--muted)' }" :title="roundsTitle">{{ roundsText }}</span>
       <span v-if="joinText" class="ml-1 shrink-0 text-[10.5px]"
             :style="{ color: 'var(--muted)' }" :title="joinTitle">{{ joinText }}</span>
+      <span v-if="unitsText" class="ml-1 shrink-0 text-[10.5px]"
+            :style="{ color: 'var(--muted)' }" :title="unitsTitle">{{ unitsText }}</span>
       <div v-if="result" class="flex items-center gap-1">
         <button class="btn btn-ghost h-[24px] px-2 text-[11.5px]"
                 :style="view === 'table' ? { color: 'var(--accent)', fontWeight: 600 } : {}"
@@ -247,8 +280,13 @@ const toggle = (id) => { openRec.value = openRec.value === id ? '' : id }
               <label class="flex items-center gap-1" title="表里没有 Al 列时，补一列 Al 填 Bal.（余量）">
                 <input v-model="cleaner.balance_col" type="checkbox" />补余量列(Al=Bal.)
               </label>
+              <label class="col-span-2 flex items-center gap-1"
+                     title="区间拆 low/high（不取中值）、界限另出标记列、补 0 列写入报告，并给出唯一键与空值归因">
+                <input v-model="modeling" type="checkbox" />建模视图（数值列规范化 + 空值归因）
+              </label>
               <span class="col-span-2 text-[10px] muted">
-                单位不改动，原样保留；补余量列只在表里没有 Al 时生效
+                普通导出只改字符层（空格/全半角），不换算单位、不改数值；
+                建模视图会把区间/界限拆成数值 + 标记列，原值不丢、绝不取中值
               </span>
             </div>
 
