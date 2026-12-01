@@ -75,11 +75,6 @@ def _compatible(slot: dict, rec) -> bool:
     return True
 
 
-def _cond_key(rec) -> tuple:
-    """条件指纹：工艺字段值不同就视为不同条件。"""
-    return tuple(sorted((k, str(getattr(v, "value", ""))) for k, v in (rec.process or {}).items()))
-
-
 # ------------------------------------------------------------------ 1. 样品级继承
 
 def inherit_within_sample(records: list) -> dict:
